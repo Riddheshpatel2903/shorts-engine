@@ -15,7 +15,13 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 from datetime import date, datetime, timedelta
 
-from core.scheduler import scheduler, scheduler_daemon, DAILY_SLOTS
+try:
+    from core.scheduler import scheduler, scheduler_daemon, DAILY_SLOTS
+except ImportError:
+    import importlib
+    import core.scheduler
+    importlib.reload(core.scheduler)
+    from core.scheduler import scheduler, scheduler_daemon, DAILY_SLOTS
 from core.cleaner import workspace_cleaner
 from core.publisher import publisher
 

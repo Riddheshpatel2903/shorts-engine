@@ -41,7 +41,14 @@ from core.publisher import publisher
 from core.autoclip_precision import autoclip_aligner, autoclip_cutter
 from core.chat_analyzer import chat_analyzer
 from core.long_video_generator import long_video_generator
-from core.scheduler import scheduler, scheduler_daemon, DAILY_SLOTS
+try:
+    from core.scheduler import scheduler, scheduler_daemon, DAILY_SLOTS
+except ImportError:
+    import importlib
+    import core.scheduler
+    importlib.reload(core.scheduler)
+    from core.scheduler import scheduler, scheduler_daemon, DAILY_SLOTS
+
 from core.api_server import api_server
 
 face_detector = FaceDetector()
