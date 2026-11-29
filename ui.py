@@ -41,7 +41,8 @@ from core.publisher import publisher
 from core.autoclip_precision import autoclip_aligner, autoclip_cutter
 from core.chat_analyzer import chat_analyzer
 from core.long_video_generator import long_video_generator
-from core.scheduler import scheduler, DAILY_SLOTS
+from core.scheduler import scheduler, scheduler_daemon, DAILY_SLOTS
+from core.api_server import api_server
 
 face_detector = FaceDetector()
 
@@ -1899,7 +1900,8 @@ elif st.session_state.nav_tab in ["🎞️ Long Video Generator", "Long Video Ge
 elif any(k in str(st.session_state.get("nav_tab", "")) for k in ["Fragmenter", "Series", "🧩"]):
     from datetime import date, timedelta
     from core.fragmenter import video_fragmenter
-    from core.scheduler import scheduler, DAILY_SLOTS
+    from core.scheduler import scheduler, scheduler_daemon, DAILY_SLOTS
+    from core.api_server import api_server
 
     st.markdown("## 🧩 Video Series Fragmenter")
     st.caption("Cleanly fragment any video or stream into continuous 30-40s sequential parts (Part 1, Part 2, ...) with automatic 30-minute interval daytime calendar scheduling. Pure video cuts — zero extra effects, overlays, or filters.")
@@ -2120,341 +2122,81 @@ elif (
     st.session_state.nav_tab in ["📅 Publishing Calendar & Library", "📁 Video Library & Storage", "Exports & Video Library"]
     or any(k in str(st.session_state.get("nav_tab", "")) for k in ["Calendar", "Library", "Publishing", "📅", "📁"])
 ):
+    import streamlit.components.v1 as components
     from datetime import datetime, date, timedelta
-    from core.scheduler import scheduler, DAILY_SLOTS
+    from core.scheduler import scheduler, scheduler_daemon, DAILY_SLOTS
+    from core.api_server import api_server
 
-    st.markdown("## 📅 Content Publishing Calendar & Video Gallery")
-    st.caption("Plan, schedule, and auto-publish YouTube Shorts and Instagram Reels across a 3-day (Today, Tomorrow, Day After Tomorrow) 12-hour daytime window with stored AI captions.")
+    st.markdown("## 📅 Content Publishing Calendar & Mouse Drag-and-Drop Library")
+    st.caption("Pure mouse drag-and-drop scheduling across a 3-day (Today, Tomorrow, Day After Tomorrow) 12-hour daytime window. Videos are automatically published at their scheduled time by the background publisher daemon.")
 
-    today = date.today()
-    day_offset = st.session_state.get("calendar_day_offset", 0)
-    base_date = today + timedelta(days=day_offset)
-    three_days = [base_date + timedelta(days=i) for i in range(3)]
+    # 1. Ensure API server & daemon are running
+    api_server.start()
+    daemon_status = scheduler_daemon.get_status()
 
+    # Daemon Telemetry Bar
+    next_due = daemon_status.get("next_due")
+    if next_due:
+        mins = next_due.get("minutes_remaining", 0)
+        t_desc = f"in {mins} min(s)" if mins > 0 else "DUE NOW!"
+        daemon_msg = f"🟢 **Live Auto-Publisher Daemon Running** • Next scheduled post: **'{next_due.get('title')}'** at `{next_due.get('time_slot')}` ({t_desc})"
+    else:
+        daemon_msg = f"🟢 **Live Auto-Publisher Daemon Running** • Actively monitoring every `{daemon_status.get('check_interval_sec', 15)}s` for upcoming scheduled slots."
+
+    st.info(daemon_msg)
+
+    # 2. Render Interactive Drag-and-Drop Calendar Board Component
+    board_html_file = Path(__file__).parent / "components" / "calendar_board" / "index.html"
+    if board_html_file.exists():
+        with open(board_html_file, "r", encoding="utf-8") as bf:
+            board_html = bf.read()
+        components.html(board_html, height=920, scrolling=True)
+    else:
+        st.error(f"Calendar board component not found at: {board_html_file}")
+
+    # 3. Scheduled Slots Quick Actions & Management Expander
     schedule_data = scheduler.get_schedule()
-    all_available_shorts = scheduler.list_all_available_shorts()
-    unscheduled_shorts = [s for s in all_available_shorts if not s["is_scheduled"]]
+    active_slots = [(k, v) for k, v in schedule_data.items() if v.get("status") == "scheduled"]
+    published_slots = [(k, v) for k, v in schedule_data.items() if v.get("status") == "published"]
 
-    # Header Control Bar
-    st.markdown("<div class='pro-card'>", unsafe_allow_html=True)
-    c_ctrl1, c_ctrl2, c_ctrl3 = st.columns([1.5, 1, 1.2])
-
-    with c_ctrl1:
-        c_nav_p, c_nav_t, c_nav_n = st.columns([1, 2, 1])
-        with c_nav_p:
-            if st.button("◀ Prev Day", key="cal_prev_day", use_container_width=True):
-                st.session_state.calendar_day_offset = day_offset - 1
-                st.rerun()
-        with c_nav_t:
-            st.markdown(f"<div style='text-align: center; font-weight: 700; padding-top: 6px; color: #0f172a; font-size: 0.95rem;'>{three_days[0].strftime('%b %d')} – {three_days[2].strftime('%b %d, %Y')}</div>", unsafe_allow_html=True)
-        with c_nav_n:
-            if st.button("Next Day ▶", key="cal_next_day", use_container_width=True):
-                st.session_state.calendar_day_offset = day_offset + 1
-                st.rerun()
-
-    with c_ctrl2:
-        if st.button("📅 Jump to Today", key="cal_today_jump", use_container_width=True):
-            st.session_state.calendar_day_offset = 0
-            st.rerun()
-
-    with c_ctrl3:
-        if st.button("⚡ Auto-Fill 3 Days (Ready Shorts)", key="cal_autofill_3days", type="primary", use_container_width=True):
-            filled = scheduler.auto_fill_3days(start_date_str=base_date.strftime("%Y-%m-%d"))
-            if filled > 0:
-                st.toast(f"🎉 Auto-scheduled {filled} viral shorts across empty 12-hour daytime slots!", icon="📅")
-            else:
-                st.toast("No empty upcoming daytime slots or no unscheduled shorts available.", icon="ℹ️")
-            st.rerun()
-
-    st.markdown("</div>", unsafe_allow_html=True)
-
-    # Indicator banner if a video is currently selected for drop
-    selected_to_drop = st.session_state.get("selected_video_to_drop")
-    if selected_to_drop:
-        sel_path = Path(selected_to_drop)
-        st.markdown(
-            f"<div style='background: #eff6ff; border: 2px dashed #2563eb; border-radius: 8px; padding: 10px 14px; margin-bottom: 14px; display: flex; justify-content: space-between; align-items: center;'>"
-            f"<div><span style='font-size: 1.1rem;'>🎯</span> <strong>Selected for Drag/Drop:</strong> <code>{sel_path.name}</code> — <em>Click any empty slot below to place it!</em></div>"
-            f"</div>",
-            unsafe_allow_html=True
-        )
-        if st.button("❌ Cancel Drop Selection", key="btn_cancel_drop_sel"):
-            st.session_state.selected_video_to_drop = None
-            st.rerun()
-
-    # 2. Main 2-Column Split: 3-Day 12-Hour Calendar (Left 54%) + Ready Shorts Video Gallery (Right 46%)
-    col_calendar, col_tray = st.columns([1.35, 1.15])
-
-    # ==========================================
-    # LEFT COLUMN: 3-DAY 12-HOUR CALENDAR
-    # ==========================================
-    with col_calendar:
-        st.markdown("<div class='pro-card'>", unsafe_allow_html=True)
-        st.markdown(
-            f"<div class='pro-card-header'>"
-            f"<span>📅 3-Day Daytime Calendar (09:00 AM – 09:00 PM)</span>"
-            f"<span class='pro-badge badge-blue'>{len(schedule_data)} Total Scheduled</span>"
-            f"</div>",
-            unsafe_allow_html=True
-        )
-
-        # 3 Day Columns
-        day_cols = st.columns(3)
-        day_labels = []
-        for d in three_days:
-            if d == today:
-                day_labels.append("🌟 TODAY")
-            elif d == today + timedelta(days=1):
-                day_labels.append("☀️ TOMORROW")
-            elif d == today + timedelta(days=2):
-                day_labels.append("🚀 DAY AFTER")
-            else:
-                day_labels.append(d.strftime("%A").upper())
-
-        for idx, (d_col, day_obj) in enumerate(zip(day_cols, three_days)):
-            day_str = day_obj.strftime("%Y-%m-%d")
-            is_today = (day_obj == today)
-
-            with d_col:
-                header_style = "background: #eff6ff; color: #2563eb; border: 2px solid #3b82f6;" if is_today else "background: #f8fafc; color: #334155; border: 1px solid #cbd5e1;"
-                st.markdown(
-                    f"<div style='border-radius: 8px; padding: 8px 4px; text-align: center; margin-bottom: 10px; {header_style}'>"
-                    f"<div style='font-size: 0.78rem; text-transform: uppercase; font-weight: 800; letter-spacing: 0.5px;'>{day_labels[idx]}</div>"
-                    f"<div style='font-size: 1.1rem; font-weight: 800;'>{day_obj.strftime('%b %d')}</div>"
-                    f"</div>",
-                    unsafe_allow_html=True
-                )
-
-                # 12-Hour Daytime Slots (09:00 AM to 09:00 PM)
-                for slot_time in DAILY_SLOTS:
-                    slot_key = scheduler.make_slot_key(day_str, slot_time)
-                    slot_entry = schedule_data.get(slot_key)
-
-                    if slot_entry:
-                        v_name = slot_entry.get("title", slot_entry.get("video_name", "Short"))[:22]
-                        status = slot_entry.get("status", "scheduled")
-                        is_pub = (status == "published")
-                        badge_color = "#059669" if is_pub else "#2563eb"
-                        slot_bg = "#ecfdf5" if is_pub else "#eff6ff"
-                        slot_border = "#a7f3d0" if is_pub else "#bfdbfe"
-
-                        st.markdown(
-                            f"<div style='background: {slot_bg}; border: 1px solid {slot_border}; border-left: 3px solid {badge_color}; border-radius: 6px; padding: 6px 6px; margin-bottom: 6px;'>"
-                            f"<div style='font-size: 0.7rem; font-weight: 700; color: #475569; display: flex; justify-content: space-between;'>"
-                            f"<span>⏰ {slot_time}</span><span>{'✅ Published' if is_pub else '📅 Scheduled'}</span>"
-                            f"</div>"
-                            f"<div style='font-size: 0.76rem; font-weight: 700; color: #0f172a; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;' title='{slot_entry.get('title')}'>{v_name}</div>"
-                            f"</div>",
-                            unsafe_allow_html=True
-                        )
-                    else:
-                        # Empty Slot Drop Target
-                        if selected_to_drop:
-                            if st.button(f"📥 Drop {slot_time}", key=f"drop_to_{slot_key}", use_container_width=True, help=f"Drop selected short into {day_str} {slot_time}"):
-                                res = scheduler.schedule_short(
-                                    date_str=day_str,
-                                    time_slot=slot_time,
-                                    video_path=selected_to_drop
-                                )
-                                if res.get("success"):
-                                    st.toast(f"🎉 Dropped video into {day_str} at {slot_time}!", icon="📅")
-                                    st.session_state.selected_video_to_drop = None
-                                    st.rerun()
-                        else:
-                            st.markdown(
-                                f"<div style='background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 6px; padding: 6px 4px; margin-bottom: 6px; text-align: center; color: #94a3b8; font-size: 0.7rem;'>"
-                                f"{slot_time} • Empty"
-                                f"</div>",
-                                unsafe_allow_html=True
-                            )
-
-        # Active Scheduled Slots List & Instant Action Bar
-        active_3day_slots = [
-            (k, v) for k, v in schedule_data.items()
-            if any(day_obj.strftime("%Y-%m-%d") in k for day_obj in three_days)
-        ]
-        if active_3day_slots:
-            with st.expander(f"📋 Scheduled Slots in this 3-Day Window ({len(active_3day_slots)} Active)", expanded=True):
-                for slot_key, slot_entry in active_3day_slots:
-                    c_sl_info, c_sl_acts = st.columns([2, 1.2])
-                    with c_sl_info:
-                        st.markdown(f"**{slot_entry.get('date')} • {slot_entry.get('time_slot')}** — {slot_entry.get('title')}")
-                        st.caption(f"📝 *{slot_entry.get('caption', '')[:100]}...*")
-                    with c_sl_acts:
-                        c_p_now, c_u_now = st.columns(2)
-                        with c_p_now:
-                            if st.button("🚀 Post", key=f"mgr_post_{slot_key}", use_container_width=True):
-                                with st.spinner("Publishing scheduled video..."):
-                                    res = scheduler.publish_slot_now(slot_key)
-                                    if res.get("success"):
-                                        st.success("Published successfully!")
-                                    else:
-                                        st.error(f"Publish note: {res.get('error', 'Check login')}")
-                                    st.rerun()
-                        with c_u_now:
-                            if st.button("❌ Remove", key=f"mgr_rm_{slot_key}", type="secondary", use_container_width=True):
-                                scheduler.unschedule_slot(slot_entry.get("date"), slot_entry.get("time_slot"))
-                                st.toast("Unscheduled slot", icon="🗑️")
-                                st.rerun()
-
-        st.markdown("</div>", unsafe_allow_html=True)
-
-    # ==========================================
-    # RIGHT COLUMN: 🎬 READY TO PUBLISH VIDEO GALLERY
-    # ==========================================
-    with col_tray:
-        st.markdown("<div class='pro-card'>", unsafe_allow_html=True)
-        st.markdown(
-            f"<div class='pro-card-header'>"
-            f"<span>🎬 Ready Video Gallery</span>"
-            f"<span class='pro-badge badge-green'>{len(unscheduled_shorts)} Ready</span>"
-            f"</div>",
-            unsafe_allow_html=True
-        )
-
-        c_srch, c_page_ctrl = st.columns([1.8, 1.2])
-        with c_srch:
-            tray_search = st.text_input("🔍 Search gallery...", placeholder="Search title, caption...", key="tray_search_query", label_visibility="collapsed")
-        with c_page_ctrl:
-            items_per_page = 6
-            gal_page = st.session_state.get("gallery_current_page", 1)
-
-        display_shorts = unscheduled_shorts
-        if tray_search and tray_search.strip():
-            q = tray_search.strip().lower()
-            display_shorts = [s for s in unscheduled_shorts if q in s["title"].lower() or q in s["caption"].lower() or q in s.get("hashtags", "").lower()]
-
-        total_shorts = len(display_shorts)
-        total_pages = max(1, (total_shorts + items_per_page - 1) // items_per_page)
-        if gal_page > total_pages:
-            gal_page = total_pages
-            st.session_state.gallery_current_page = gal_page
-
-        start_idx = (gal_page - 1) * items_per_page
-        end_idx = start_idx + items_per_page
-        page_shorts = display_shorts[start_idx:end_idx]
-
-        if total_pages > 1:
-            c_p_prev, c_p_info, c_p_next = st.columns([1, 2, 1])
-            with c_p_prev:
-                if st.button("◀ Prev", key="btn_gal_prev", disabled=(gal_page <= 1), use_container_width=True):
-                    st.session_state.gallery_current_page = max(1, gal_page - 1)
-                    st.rerun()
-            with c_p_info:
-                st.markdown(f"<div style='text-align: center; font-size: 0.8rem; font-weight: 700; color: #475569; padding-top: 6px;'>Page {gal_page} / {total_pages} ({total_shorts} Videos)</div>", unsafe_allow_html=True)
-            with c_p_next:
-                if st.button("Next ▶", key="btn_gal_next", disabled=(gal_page >= total_pages), use_container_width=True):
-                    st.session_state.gallery_current_page = min(total_pages, gal_page + 1)
-                    st.rerun()
-
-        if not display_shorts:
-            st.info("No videos found in ready gallery. Generate new shorts in Section 1, catch viral reels in Section 2, or fragment videos in Section 3.")
-        else:
-            for s_idx, s_item in enumerate(page_shorts):
-                s_path = Path(s_item["path"])
-                s_title = s_item["title"]
-                s_score = s_item["viral_score"]
-                card_id = f"gal_{gal_page}_{s_idx}_{s_path.stem}"
-
-                st.markdown(
-                    f"<div class='short-item-card' style='margin-bottom: 12px; padding: 14px; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; box-shadow: 0 1px 3px rgba(0,0,0,0.03);'>"
-                    f"<div style='display: flex; justify-content: space-between; align-items: start; gap: 8px; margin-bottom: 6px;'>"
-                    f"<div style='font-size: 0.92rem; font-weight: 700; color: #0f172a; line-height: 1.3;'>{s_title}</div>"
-                    f"<span class='pro-badge badge-blue' style='flex-shrink: 0;'>🔥 {s_score}% Viral</span>"
-                    f"</div>"
-                    f"<div style='font-size: 0.74rem; color: #64748b; margin-bottom: 8px;'>"
-                    f"📁 <code>{s_item['name']}</code> • {s_item['size_mb']} MB"
-                    f"</div>"
-                    f"</div>",
-                    unsafe_allow_html=True
-                )
-
-                # 🎬 1. Direct Playable Video Player right on each card
-                if s_path.exists():
-                    st.video(str(s_path))
+    with st.expander(f"📋 Scheduled & Published Slots Overview ({len(active_slots)} Upcoming, {len(published_slots)} Published)", expanded=False):
+        c_rf1, c_rf2 = st.columns([1, 3])
+        with c_rf1:
+            if st.button("⚡ Force Check & Publish Due Now", key="btn_force_check_due", use_container_width=True):
+                res = scheduler_daemon.trigger_check_now()
+                if res:
+                    st.success(f"Triggered publication of {len(res)} due slots!")
                 else:
-                    st.warning(f"Video file missing on disk: {s_path.name}")
+                    st.info("No slots currently due.")
+                st.rerun()
 
-                # 2. Stored Topic-Accurate AI Caption & Hashtags
-                with st.expander("📝 View Stored AI Caption & Hashtags", expanded=False):
-                    st.caption(s_item.get('caption', ''))
-                    st.code(s_item.get("hashtags", "#shorts #viral #reels"), language=None)
-
-                # 3. Drag & Drop / 1-Click Scheduling to Next Available Slot
-                next_d, next_s = scheduler.find_next_available_slot(start_date_str=today.strftime("%Y-%m-%d"), days_ahead=3)
-                c_auto_drop, c_select_drop = st.columns([1.5, 1.1])
-                with c_auto_drop:
-                    if st.button(f"⚡ Drop to Next Slot ({next_s})", key=f"btn_autodrop_{card_id}", type="primary", use_container_width=True, help=f"Instantly schedule to next open daytime slot: {next_d} {next_s}"):
-                        res = scheduler.schedule_short(
-                            date_str=next_d,
-                            time_slot=next_s,
-                            video_path=str(s_path)
-                        )
-                        if res.get("success"):
-                            st.toast(f"🎉 Scheduled to {next_d} at {next_s}!", icon="📅")
+        if schedule_data:
+            for s_key, s_data in sorted(schedule_data.items(), key=lambda x: (x[1].get('date', ''), x[1].get('time_slot', ''))):
+                c_inf, c_acts = st.columns([2.5, 1.2])
+                with c_inf:
+                    status_badge = "✅ Published" if s_data.get("status") == "published" else "⏰ Scheduled"
+                    st.markdown(f"**{s_data.get('date')} • {s_data.get('time_slot')}** — {s_data.get('title')} ({status_badge})")
+                    if s_data.get("published_at"):
+                        st.caption(f"Published at: `{s_data.get('published_at')}`")
+                with c_acts:
+                    c_p, c_u = st.columns(2)
+                    with c_p:
+                        if st.button("🚀 Post Now", key=f"tbl_post_{s_key}", use_container_width=True):
+                            with st.spinner("Publishing video now..."):
+                                res = scheduler.publish_slot_now(s_key)
+                                if res.get("success"):
+                                    st.success("Published successfully!")
+                                else:
+                                    st.error(f"Publish error: {res.get('error')}")
+                                st.rerun()
+                    with c_u:
+                        if st.button("❌ Remove", key=f"tbl_rm_{s_key}", use_container_width=True):
+                            scheduler.unschedule_slot(s_data.get("date"), s_data.get("time_slot"))
+                            st.toast("Slot removed from calendar.", icon="🗑️")
                             st.rerun()
-                with c_select_drop:
-                    if st.button("🎯 Select for Drop", key=f"btn_seldrop_{card_id}", use_container_width=True, help="Select this video to drop into any slot on the calendar"):
-                        st.session_state.selected_video_to_drop = str(s_path)
-                        st.rerun()
-
-                # Custom Slot Picker
-                with st.expander("📅 Custom Slot Drop Target", expanded=False):
-                    c_sc_d, c_sc_t = st.columns(2)
-                    with c_sc_d:
-                        sc_date = st.date_input("Date", value=today, key=f"inp_d_{card_id}")
-                    with c_sc_t:
-                        sc_time = st.selectbox("Slot", options=DAILY_SLOTS, key=f"inp_t_{card_id}")
-                    if st.button("📥 Drop into Selected Slot", key=f"btn_sched_{card_id}", use_container_width=True):
-                        d_str = sc_date.strftime("%Y-%m-%d")
-                        res = scheduler.schedule_short(
-                            date_str=d_str,
-                            time_slot=sc_time,
-                            video_path=str(s_path)
-                        )
-                        if res.get("success"):
-                            st.toast(f"Scheduled '{s_title[:25]}' to {sc_time} on {d_str}!", icon="📅")
-                            st.rerun()
-
-                # 4. Instant Action Toolbar: Post YouTube, Post Instagram, and Delete
-                c_dir_yt, c_dir_ig, c_dir_del = st.columns([1, 1, 1])
-                with c_dir_yt:
-                    if st.button("🚀 YouTube", key=f"btn_yt_{card_id}", use_container_width=True, help="Publish immediately to YouTube Shorts"):
-                        with st.spinner("Posting to YouTube Shorts..."):
-                            res = publisher.publish_to_youtube(
-                                video_path=str(s_path),
-                                title=s_item["title"],
-                                description=s_item["caption"],
-                                tags=s_item["hashtags"]
-                            )
-                            if res.get("success"):
-                                st.success(f"Published: {res.get('url')}")
-                            else:
-                                st.error(f"Error: {res.get('error')}")
-                with c_dir_ig:
-                    if st.button("🚀 Instagram", key=f"btn_ig_{card_id}", use_container_width=True, help="Publish immediately to Instagram Reels"):
-                        with st.spinner("Posting to Instagram Reels..."):
-                            full_c = f"{s_item['caption']}\n\n{s_item['hashtags']}".strip()
-                            res = publisher.publish_to_instagram(
-                                video_url_or_path=str(s_path),
-                                caption=full_c
-                            )
-                            if res.get("success"):
-                                st.success("Published to Instagram Reels!")
-                            else:
-                                st.error(f"Error: {res.get('error')}")
-                with c_dir_del:
-                    if st.button("🗑️ Delete", key=f"btn_del_{card_id}", type="secondary", use_container_width=True, help="Permanently delete this video and metadata from disk"):
-                        scheduler.unschedule_by_path(str(s_path))
-                        if workspace_cleaner.delete_single_deliverable(str(s_path)):
-                            st.toast(f"🗑️ Deleted {s_item['name']} successfully!", icon="🗑️")
-                            st.rerun()
-                        else:
-                            st.error("Failed to delete video file.")
-
-                st.markdown("<hr style='margin: 14px 0; border: none; border-top: 1px solid #f1f5f9;'>", unsafe_allow_html=True)
-
-        st.markdown("</div>", unsafe_allow_html=True)
+                st.markdown("<hr style='margin: 6px 0; border: none; border-top: 1px solid #f1f5f9;'>", unsafe_allow_html=True)
+        else:
+            st.info("No slots scheduled yet. Drag shorts onto the calendar above to schedule.")
 
     # 3. Disk Storage & Deep Memory Clean Telemetry
     storage_info = workspace_cleaner.get_storage_stats()

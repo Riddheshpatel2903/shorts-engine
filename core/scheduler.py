@@ -11,7 +11,9 @@ Features:
 
 import os
 import json
+import time
 import logging
+import threading
 from datetime import datetime, date, timedelta
 from pathlib import Path
 from typing import Dict, Any, List, Optional
@@ -40,6 +42,7 @@ class ContentScheduler:
 
     def __init__(self):
         self.schedule_file = SCHEDULE_FILE
+        self._active_uploads = set()
         self._ensure_file()
 
     def _ensure_file(self):
@@ -386,6 +389,153 @@ class ContentScheduler:
 
         return {"success": has_success, "slot": slot, "results": results}
 
+    def check_and_publish_due_slots(self) -> List[Dict[str, Any]]:
+        """
+        Actively checks schedule for slots whose date and time have arrived.
+        Automatically triggers publishing to YouTube Shorts & Instagram Reels.
+        """
+        schedule = self._load()
+        now = datetime.now()
+        executed = []
 
-# Global singleton instance
+        for slot_key, slot in list(schedule.items()):
+            if slot.get("status") != "scheduled":
+                continue
+            d_str = slot.get("date")
+            t_str = slot.get("time_slot")
+            if not d_str or not t_str:
+                continue
+
+            try:
+                slot_dt = datetime.strptime(f"{d_str} {t_str}", "%Y-%m-%d %I:%M %p")
+            except Exception as e:
+                logger.warning(f"Could not parse slot time {d_str} {t_str}: {e}")
+                continue
+
+            # If current time is equal to or past scheduled time:
+            if now >= slot_dt:
+                if slot_key in self._active_uploads:
+                    continue
+                self._active_uploads.add(slot_key)
+                logger.info(f"⏰ Scheduled slot '{slot_key}' is DUE (scheduled: {slot_dt}, now: {now}). Starting automated upload...")
+                try:
+                    res = self.publish_slot_now(slot_key)
+                    executed.append({"slot_key": slot_key, "title": slot.get("title"), "result": res})
+                    logger.info(f"Automated upload for '{slot_key}' finished. Success: {res.get('success')}")
+                except Exception as ex:
+                    logger.error(f"Error during automated publish of '{slot_key}': {ex}")
+                finally:
+                    self._active_uploads.discard(slot_key)
+
+        return executed
+
+    def get_next_due_slot(self) -> Optional[Dict[str, Any]]:
+        """
+        Finds the earliest upcoming scheduled slot that has not been published yet.
+        Returns details and time remaining in minutes/seconds.
+        """
+        schedule = self._load()
+        now = datetime.now()
+        upcoming = []
+
+        for slot_key, slot in schedule.items():
+            if slot.get("status") != "scheduled":
+                continue
+            d_str = slot.get("date")
+            t_str = slot.get("time_slot")
+            if not d_str or not t_str:
+                continue
+            try:
+                slot_dt = datetime.strptime(f"{d_str} {t_str}", "%Y-%m-%d %I:%M %p")
+            except Exception:
+                continue
+
+            diff = (slot_dt - now).total_seconds()
+            upcoming.append((diff, slot_dt, slot_key, slot))
+
+        if not upcoming:
+            return None
+
+        # Sort by closest time
+        upcoming.sort(key=lambda x: x[0])
+        diff_sec, slot_dt, slot_key, slot = upcoming[0]
+        return {
+            "slot_key": slot_key,
+            "title": slot.get("title", slot.get("video_name", "Video")),
+            "date": slot.get("date"),
+            "time_slot": slot.get("time_slot"),
+            "datetime": slot_dt.isoformat(),
+            "seconds_remaining": max(0, int(diff_sec)),
+            "minutes_remaining": max(0, int(diff_sec // 60)),
+            "is_due_now": diff_sec <= 0
+        }
+
+
+class BackgroundSchedulerDaemon:
+    """
+    Background daemon thread that continuously monitors publishing_schedule.json.
+    Whenever a slot's scheduled time arrives, it automatically executes upload
+    and publishing to YouTube Shorts and Instagram Reels.
+    """
+    def __init__(self, scheduler_inst: ContentScheduler, check_interval_sec: int = 15):
+        self.scheduler = scheduler_inst
+        self.check_interval_sec = check_interval_sec
+        self._thread = None
+        self._running = False
+        self._last_check = None
+        self._last_published = []
+        self._lock = threading.Lock()
+
+    def start(self):
+        with self._lock:
+            if self._running and self._thread and self._thread.is_alive():
+                return
+            self._running = True
+            self._thread = threading.Thread(target=self._run_loop, daemon=True, name="AutoPublisherDaemon")
+            self._thread.start()
+            logger.info("🟢 Background Auto-Publish Scheduler Daemon started (interval: %ds).", self.check_interval_sec)
+
+    def stop(self):
+        with self._lock:
+            self._running = False
+
+    def is_running(self) -> bool:
+        return self._running and self._thread is not None and self._thread.is_alive()
+
+    def trigger_check_now(self) -> List[Dict[str, Any]]:
+        """Forces an immediate check and upload of any due slots."""
+        return self.scheduler.check_and_publish_due_slots()
+
+    def _run_loop(self):
+        while self._running:
+            try:
+                self._last_check = datetime.now()
+                res = self.scheduler.check_and_publish_due_slots()
+                if res:
+                    self._last_published.extend(res)
+                    logger.info("Daemon executed %d due uploads at %s", len(res), self._last_check)
+            except Exception as e:
+                logger.error("Daemon exception during check: %e", e)
+
+            # Sleep in small 0.5s increments for instant clean shutdown
+            for _ in range(int(self.check_interval_sec * 2)):
+                if not self._running:
+                    break
+                time.sleep(0.5)
+
+    def get_status(self) -> Dict[str, Any]:
+        next_due = self.scheduler.get_next_due_slot()
+        return {
+            "running": self.is_running(),
+            "check_interval_sec": self.check_interval_sec,
+            "last_check": self._last_check.isoformat() if self._last_check else None,
+            "next_due": next_due,
+            "last_published_count": len(self._last_published)
+        }
+
+
+# Global singleton instances
 scheduler = ContentScheduler()
+scheduler_daemon = BackgroundSchedulerDaemon(scheduler, check_interval_sec=15)
+# Auto-start the background publisher daemon
+scheduler_daemon.start()
